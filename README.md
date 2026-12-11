@@ -161,5 +161,7 @@ To run the companion against your own relay:
    `KLPQ_COMPANION_URL=https://your-relay.example` to use that relay for the
    companion. An HTTP loopback URL also works for local desktop testing.
 
-Live alerts follow the desktop's notification and pinned-channel settings.
-The phone shows generic lock-screen text and decrypts the channel name locally.
+Phone alerts use the desktop defaults until you select a mode in the companion.
+That mode applies to the paired phone only. The companion shows an encrypted
+live-channel list from the desktop and marks older updates as stale. Lock-screen
+alerts use generic text, and the companion decrypts channel names locally.

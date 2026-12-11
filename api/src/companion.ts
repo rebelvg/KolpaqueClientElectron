@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { toDataURL } from 'qrcode';
 
 import { KLPQ_SERVICE_URL } from './api-clients';
+import type { Channel } from './channel-class';
 import { logger } from './logs';
 import { main } from './main';
 
@@ -18,6 +19,7 @@ interface RelayStatus {
   activeId: string | null;
   pendingId: string | null;
   subscribed: boolean;
+  alertMode?: 'desktop' | 'all' | 'pinned' | 'off';
 }
 
 const emptyStatus = { activeId: null, pendingId: null, subscribed: false };
@@ -155,29 +157,7 @@ async function createInvitation() {
   return { code, qrCode, expiresAt: result.expiresAt };
 }
 
-async function sendAlert(type: 'live' | 'test', name: string) {
-  const state = readState();
-
-  if (!state || Object.keys(state.keys).length === 0) {
-    if (type === 'test') {
-      throw new Error('Pair a phone first.');
-    }
-
-    return;
-  }
-
-  const { activeId, subscribed } = await request<RelayStatus>(state, 'desktop');
-  const key = activeId && state.keys[activeId];
-
-  if (!key || !subscribed) {
-    if (type === 'test') {
-      throw new Error('Enable notifications on the paired phone first.');
-    }
-
-    return;
-  }
-
-  const id = randomUUID();
+function encrypt(key: string, payload: string, context: string) {
   const iv = randomBytes(12);
   const cipher = createCipheriv(
     'aes-256-gcm',
@@ -185,30 +165,153 @@ async function sendAlert(type: 'live' | 'test', name: string) {
     iv,
   );
 
-  cipher.setAAD(Buffer.from(`1:${activeId}:${id}`));
-  const payload = JSON.stringify({
-    type,
-    name: Array.from(name).slice(0, 120).join(''),
-    time: Date.now(),
-  });
+  cipher.setAAD(Buffer.from(context));
+
   const ciphertext = Buffer.concat([
     cipher.update(payload),
     cipher.final(),
     cipher.getAuthTag(),
   ]);
 
+  return {
+    iv: iv.toString('base64url'),
+    ciphertext: ciphertext.toString('base64url'),
+  };
+}
+
+function channelName(name: string) {
+  return Array.from(name).slice(0, 120).join('');
+}
+
+type Alert =
+  | { type: 'live'; name: string; pinned: boolean; desktopEligible: boolean }
+  | { type: 'test'; name: string };
+
+async function sendAlert(alert: Alert) {
+  const state = readState();
+
+  if (!state || Object.keys(state.keys).length === 0) {
+    if (alert.type === 'test') {
+      throw new Error('Pair a phone first.');
+    }
+
+    return;
+  }
+
+  const {
+    activeId,
+    subscribed,
+    alertMode = 'desktop',
+  } = await request<RelayStatus>(state, 'desktop');
+  const key = activeId && state.keys[activeId];
+
+  if (!key || !subscribed) {
+    if (alert.type === 'test') {
+      throw new Error('Enable notifications on the paired phone first.');
+    }
+
+    return;
+  }
+
+  if (
+    alert.type === 'live' &&
+    alertMode !== 'all' &&
+    !(alertMode === 'pinned' && alert.pinned) &&
+    !(alertMode === 'desktop' && alert.desktopEligible)
+  ) {
+    return;
+  }
+
+  const id = randomUUID();
+  const payload = JSON.stringify({
+    type: alert.type,
+    name: channelName(alert.name),
+    time: Date.now(),
+  });
+
   await request(state, 'events', 'POST', {
     id,
     pairingId: activeId,
-    iv: iv.toString('base64url'),
-    ciphertext: ciphertext.toString('base64url'),
+    ...encrypt(key, payload, `1:${activeId}:${id}`),
   });
 }
 
-export function publishLiveAlert(name: string) {
-  void sendAlert('live', name).catch(() =>
+export function publishLiveAlert(
+  name: string,
+  pinned: boolean,
+  desktopEligible: boolean,
+) {
+  void sendAlert({ type: 'live', name, pinned, desktopEligible }).catch(() =>
     logger('warn', 'companion_push_failed'),
   );
+}
+
+export function startCompanionLiveSync(liveChannels: () => readonly Channel[]) {
+  let lastSnapshot: { payload: string; sentAt: number } | undefined;
+  let retryAfter = 0;
+
+  async function publishSnapshot() {
+    const state = readState();
+
+    if (!state || Object.keys(state.keys).length === 0) {
+      lastSnapshot = undefined;
+      retryAfter = 0;
+
+      return;
+    }
+
+    const now = Date.now();
+
+    if (now < retryAfter) {
+      return;
+    }
+
+    const channels = liveChannels();
+    const payload = JSON.stringify({
+      count: channels.length,
+      channels: channels.slice(0, 500).map((channel) => ({
+        name: channelName(channel.visibleName),
+        service: channel.service.name,
+        pinned: channel.isPinned,
+      })),
+    });
+
+    if (
+      lastSnapshot?.payload === payload &&
+      now - lastSnapshot.sentAt < 45_000
+    ) {
+      return;
+    }
+
+    const { activeId, alertMode } = await request<RelayStatus>(
+      state,
+      'desktop',
+    );
+    const key = activeId && state.keys[activeId];
+
+    if (!key || alertMode === undefined) {
+      retryAfter = Date.now() + 30_000;
+
+      return;
+    }
+
+    await request(state, 'live', 'PUT', {
+      pairingId: activeId,
+      ...encrypt(key, payload, `1:live:${activeId}`),
+    });
+    lastSnapshot = { payload, sentAt: Date.now() };
+  }
+
+  function tick() {
+    void publishSnapshot()
+      .catch(() => {
+        retryAfter = Date.now() + 30_000;
+        logger('warn', 'companion_live_sync_failed');
+      })
+      .finally(() => setTimeout(tick, 10_000).unref());
+  }
+
+  tick();
 }
 
 let changingPairing = false;
@@ -230,7 +333,8 @@ export function registerCompanionHandlers() {
     companion_status: getStatus,
     companion_open: () => shell.openExternal(companionUrl().href),
     companion_pair: () => changePairing(createInvitation),
-    companion_test: () => sendAlert('test', 'Test notification'),
+    companion_test: () =>
+      sendAlert({ type: 'test', name: 'Test notification' }),
     companion_disconnect: () =>
       changePairing(async () => {
         const state = readState();

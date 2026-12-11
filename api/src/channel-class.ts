@@ -175,9 +175,7 @@ export class Channel extends EventEmitter {
     logger('info', this.url, 'went_online');
 
     if (printBalloon) {
-      if (shouldNotify(this)) {
-        publishLiveAlert(this.visibleName);
-      }
+      publishLiveAlert(this.visibleName, this.isPinned, shouldNotify(this));
 
       if (!this.autoStart) {
         printNotification('Stream is Live', this.visibleName, this);
