@@ -183,6 +183,70 @@ function channelName(name: string) {
   return Array.from(name).slice(0, 120).join('');
 }
 
+function channelWatchUrl(channel: Channel): string | undefined {
+  let url: URL;
+
+  try {
+    url = new URL(channel.embedUrl());
+  } catch {
+    return;
+  }
+
+  if (
+    (url.protocol !== 'https:' && url.protocol !== 'http:') ||
+    url.username ||
+    url.password
+  ) {
+    return;
+  }
+
+  if (
+    channel.service.name.startsWith('youtube-') &&
+    (url.hostname === 'www.youtube.com' || url.hostname === 'youtube.com')
+  ) {
+    url.pathname = url.pathname.replace(/\/streams$/, '/live');
+  }
+
+  return url.href;
+}
+
+function liveSnapshot(channels: readonly Channel[]) {
+  // The relay accepts 600,000 base64url characters, including the 16-byte GCM tag.
+  const maxBytes = 450_000 - 16;
+  const rows: {
+    name: string;
+    service: string;
+    pinned: boolean;
+    watchUrl?: string;
+  }[] = [];
+  const snapshot = { count: channels.length, channels: rows };
+  const emptyBytes = Buffer.byteLength(JSON.stringify(snapshot));
+  let bytes = emptyBytes;
+
+  for (const channel of channels.slice(0, 500)) {
+    const row = {
+      name: channelName(channel.visibleName),
+      service: channel.service.name,
+      pinned: channel.isPinned,
+      watchUrl: channelWatchUrl(channel),
+    };
+    let rowBytes = Buffer.byteLength(JSON.stringify(row));
+
+    if (emptyBytes + rowBytes > maxBytes) {
+      row.watchUrl = undefined;
+      rowBytes = Buffer.byteLength(JSON.stringify(row));
+    }
+
+    bytes += rowBytes + (rows.length ? 1 : 0);
+    if (bytes > maxBytes) {
+      break;
+    }
+    rows.push(row);
+  }
+
+  return JSON.stringify(snapshot);
+}
+
 type Alert =
   | { type: 'live'; name: string; pinned: boolean; desktopEligible: boolean }
   | { type: 'test'; name: string };
@@ -266,15 +330,7 @@ export function startCompanionLiveSync(liveChannels: () => readonly Channel[]) {
       return;
     }
 
-    const channels = liveChannels();
-    const payload = JSON.stringify({
-      count: channels.length,
-      channels: channels.slice(0, 500).map((channel) => ({
-        name: channelName(channel.visibleName),
-        service: channel.service.name,
-        pinned: channel.isPinned,
-      })),
-    });
+    const payload = liveSnapshot(liveChannels());
 
     if (
       lastSnapshot?.payload === payload &&
