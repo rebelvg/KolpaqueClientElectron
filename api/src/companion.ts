@@ -1,0 +1,246 @@
+import axios from 'axios';
+import { app, clipboard, ipcMain, safeStorage, shell } from 'electron';
+import { createCipheriv, randomBytes, randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { KLPQ_SERVICE_URL } from './api-clients';
+import { logger } from './logs';
+import { main } from './main';
+
+interface LocalState {
+  credential: string;
+  keys: Record<string, string>;
+}
+
+interface RelayStatus {
+  activeId: string | null;
+  pendingId: string | null;
+  subscribed: boolean;
+}
+
+const emptyStatus = { activeId: null, pendingId: null, subscribed: false };
+
+function companionUrl() {
+  const url = new URL(
+    '/companion/',
+    process.env.KLPQ_COMPANION_URL || KLPQ_SERVICE_URL,
+  );
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) {
+    throw new Error('The companion relay requires HTTPS.');
+  }
+  return url;
+}
+
+function statePath() {
+  return join(app.getPath('userData'), 'companion-push.json');
+}
+
+function readState(): LocalState | undefined {
+  const file = statePath();
+  if (!existsSync(file)) {
+    return;
+  }
+  const { encrypted, data } = JSON.parse(readFileSync(file, 'utf8'));
+  const state = encrypted
+    ? safeStorage.decryptString(Buffer.from(data, 'base64'))
+    : data;
+  return JSON.parse(state);
+}
+
+function saveState(state: LocalState) {
+  const file = statePath();
+  const temp = `${file}.tmp`;
+  const json = JSON.stringify(state);
+  const encrypted =
+    safeStorage.isEncryptionAvailable() &&
+    (process.platform !== 'linux' ||
+      safeStorage.getSelectedStorageBackend() !== 'basic_text');
+  const data = encrypted
+    ? safeStorage.encryptString(json).toString('base64')
+    : json;
+
+  writeFileSync(temp, JSON.stringify({ encrypted, data }), { mode: 0o600 });
+  renameSync(temp, file);
+}
+
+async function request<T>(
+  state: LocalState,
+  endpoint: string,
+  method = 'GET',
+  data?: unknown,
+): Promise<T> {
+  try {
+    const { data: response } = await axios.request<T>({
+      url: new URL(`api/v1/${endpoint}`, companionUrl()).href,
+      method,
+      data,
+      headers: { Authorization: `Bearer ${state.credential}` },
+      timeout: 10000,
+      maxRedirects: 0,
+    });
+    return response;
+  } catch (error) {
+    if (axios.isAxiosError<{ error?: string }>(error)) {
+      throw new Error(
+        error.response?.data?.error || 'The companion relay is unavailable.',
+      );
+    }
+    throw error;
+  }
+}
+
+async function getStatus() {
+  const state = readState();
+  if (!state) {
+    return emptyStatus;
+  }
+  return request<RelayStatus>(state, 'desktop');
+}
+
+async function createInvitation() {
+  const state = readState() ?? {
+    credential: randomBytes(32).toString('base64url'),
+    keys: {},
+  };
+  const id = randomUUID();
+  const token = randomBytes(32).toString('base64url');
+  const key = randomBytes(32).toString('base64url');
+  const current = Object.keys(state.keys).length
+    ? await request<RelayStatus>(state, 'desktop')
+    : emptyStatus;
+
+  const keys = { [id]: key };
+  for (const previous of [current.activeId, current.pendingId]) {
+    if (previous && state.keys[previous]) {
+      keys[previous] = state.keys[previous];
+    }
+  }
+
+  // Persist the key before making the code redeemable.
+  saveState({ ...state, keys });
+  const result = await request<RelayStatus & { expiresAt: string }>(
+    state,
+    'invites',
+    'POST',
+    { id, token },
+  );
+  for (const previous of Object.keys(keys)) {
+    if (previous !== result.activeId && previous !== result.pendingId) {
+      delete keys[previous];
+    }
+  }
+  saveState({ ...state, keys });
+
+  return { code: `klpq1.${id}.${token}.${key}`, expiresAt: result.expiresAt };
+}
+
+async function sendAlert(type: 'live' | 'test', name: string) {
+  const state = readState();
+  if (!state || Object.keys(state.keys).length === 0) {
+    if (type === 'test') throw new Error('Pair a phone first.');
+    return;
+  }
+
+  const { activeId, subscribed } = await request<RelayStatus>(state, 'desktop');
+  const key = activeId && state.keys[activeId];
+  if (!key || !subscribed) {
+    if (type === 'test')
+      throw new Error('Enable notifications on the paired phone first.');
+    return;
+  }
+
+  const id = randomUUID();
+  const iv = randomBytes(12);
+  const cipher = createCipheriv(
+    'aes-256-gcm',
+    Buffer.from(key, 'base64url'),
+    iv,
+  );
+  cipher.setAAD(Buffer.from(`1:${activeId}:${id}`));
+  const payload = JSON.stringify({
+    type,
+    name: Array.from(name).slice(0, 120).join(''),
+    time: Date.now(),
+  });
+  const ciphertext = Buffer.concat([
+    cipher.update(payload),
+    cipher.final(),
+    cipher.getAuthTag(),
+  ]);
+
+  await request(state, 'events', 'POST', {
+    id,
+    pairingId: activeId,
+    iv: iv.toString('base64url'),
+    ciphertext: ciphertext.toString('base64url'),
+  });
+}
+
+export function publishLiveAlert(name: string) {
+  void sendAlert('live', name).catch(() =>
+    logger('warn', 'companion_push_failed'),
+  );
+}
+
+let changingPairing = false;
+async function changePairing<T>(change: () => Promise<T>) {
+  if (changingPairing) {
+    throw new Error('Another pairing change is in progress.');
+  }
+  changingPairing = true;
+  try {
+    return await change();
+  } finally {
+    changingPairing = false;
+  }
+}
+
+export function registerCompanionHandlers() {
+  const actions = {
+    companion_status: getStatus,
+    companion_open: () => shell.openExternal(companionUrl().href),
+    companion_pair: () => changePairing(createInvitation),
+    companion_test: () => sendAlert('test', 'Test notification'),
+    companion_disconnect: () =>
+      changePairing(async () => {
+        const state = readState();
+        if (state) {
+          await request(state, 'desktop', 'DELETE');
+          saveState({ ...state, keys: {} });
+        }
+      }),
+    companion_copy: (code: unknown) => {
+      if (
+        typeof code === 'string' &&
+        /^klpq1\.[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43}$/.test(
+          code,
+        )
+      ) {
+        clipboard.writeText(code);
+      }
+    },
+  };
+
+  for (const [channel, action] of Object.entries(actions)) {
+    ipcMain.handle(channel, async (event, arg) => {
+      if (
+        event.sender !== main.mainWindow?.webContents ||
+        event.senderFrame !== event.sender.mainFrame
+      ) {
+        return { error: 'Companion settings are unavailable.' };
+      }
+      try {
+        return { result: await action(arg) };
+      } catch (error) {
+        return {
+          error:
+            error instanceof Error
+              ? error.message
+              : 'The companion request failed.',
+        };
+      }
+    });
+  }
+}

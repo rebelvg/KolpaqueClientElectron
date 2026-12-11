@@ -136,3 +136,27 @@ podman run --rm -it \
 -v "$PWD:/workspace" \
 -w /workspace \
 electron-dev
+
+## Phone Companion
+
+The companion relays live alerts from one running desktop to one paired PWA.
+Open `Settings → Phone Companion` in Electron and select `Pair phone`.
+Open the relay's `/companion/` page on your phone. On iPhone or iPad, add it to
+the Home Screen and reopen it from there. Paste the code, enable notifications,
+and use `Send test notification` in Electron. The code includes the encryption
+key, so transfer it privately. Use `Disconnect phone` to revoke the pairing.
+
+To run the companion against your own relay:
+
+1. Install the service dependencies in `kolpaque-client-service` and run
+   `yarn web-push generate-vapid-keys`.
+2. Configure MongoDB and the existing service settings. Set the three
+   `COMPANION_VAPID_*` entries in `.env` using the generated key pair and your
+   contact address. Keep the key pair stable across restarts.
+3. Start the service and expose it over HTTPS with `/companion/` and
+   `/companion/api/v1/` on the same origin. Launch Electron with
+   `KLPQ_COMPANION_URL=https://your-relay.example` to use that relay for the
+   companion. An HTTP loopback URL also works for local desktop testing.
+
+Live alerts follow the desktop's notification and pinned-channel settings.
+The phone shows generic lock-screen text and decrypts the channel name locally.

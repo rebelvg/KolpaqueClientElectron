@@ -35,6 +35,7 @@ import { init } from './client-init';
 import { CLIENT_NAME, CLIENT_VERSION } from './globals';
 import { Channel } from './channel-class';
 import { Config } from './config-class';
+import { registerCompanionHandlers } from './companion';
 
 logger(
   'info',
@@ -43,6 +44,8 @@ logger(
   process.env.REACT_ENV === 'dev',
   CLIENT_VERSION,
 );
+
+registerCompanionHandlers();
 
 let forceQuit = false;
 

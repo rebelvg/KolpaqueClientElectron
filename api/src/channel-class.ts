@@ -5,7 +5,8 @@ import { EventEmitter } from 'events';
 import * as uuid from 'uuid';
 
 import { logger } from './logs';
-import { printNotification } from './notifications';
+import { printNotification, shouldNotify } from './notifications';
+import { publishLiveAlert } from './companion';
 import { config } from './settings-file';
 import {
   BaseStreamService,
@@ -174,6 +175,10 @@ export class Channel extends EventEmitter {
     logger('info', this.url, 'went_online');
 
     if (printBalloon) {
+      if (shouldNotify(this)) {
+        publishLiveAlert(this.visibleName);
+      }
+
       if (!this.autoStart) {
         printNotification('Stream is Live', this.visibleName, this);
       } else {

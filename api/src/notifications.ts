@@ -13,19 +13,18 @@ export function printNotification(
 ): void {
   logger('info', 'printNotification', title, content);
 
-  if (!config.settings.showNotifications) {
-    return;
+  if (shouldNotify(channel)) {
+    printNewNotification(title, content, channel);
   }
+}
 
-  if (
-    config.settings.showNotificationsOnlyFavorites &&
-    channel &&
-    !channel.isPinned
-  ) {
-    return;
-  }
-
-  printNewNotification(title, content, channel);
+export function shouldNotify(channel: Channel | null): boolean {
+  return (
+    config.settings.showNotifications &&
+    (!config.settings.showNotificationsOnlyFavorites ||
+      !channel ||
+      channel.isPinned)
+  );
 }
 
 function printNewNotification(

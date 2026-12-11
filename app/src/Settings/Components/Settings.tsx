@@ -5,10 +5,12 @@ import { Form } from 'react-final-form';
 import SettingsForm from '../../Settings/Forms/SettingsForm';
 import ImportForm from '../../Settings/Forms/ImportForm';
 import Logs from '../../Settings/Forms/LogsForm';
+import CompanionSettings from './CompanionSettings';
 import { Integrations, Settings as SettingsType } from '../../Shared/types';
 
 const options = [
   { value: 'general', label: 'General Settings' },
+  { value: 'companion', label: 'Phone Companion' },
   // { value: 'import', label: 'Import Settings' },
   { value: 'logs', label: 'Logs' },
 ];
@@ -21,7 +23,7 @@ interface SettingsProps {
 }
 
 interface SettingsState {
-  activeKey: 'general' | 'import' | 'logs';
+  activeKey: 'general' | 'companion' | 'import' | 'logs';
 }
 
 export default class Settings extends Component<SettingsProps, SettingsState> {
@@ -128,6 +130,7 @@ export default class Settings extends Component<SettingsProps, SettingsState> {
           />
         )}
 
+        {activeKey === 'companion' && <CompanionSettings />}
         {activeKey === 'logs' && <Logs />}
       </Container>
     );
