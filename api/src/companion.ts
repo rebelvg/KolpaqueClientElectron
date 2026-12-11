@@ -3,6 +3,7 @@ import { app, clipboard, ipcMain, safeStorage, shell } from 'electron';
 import { createCipheriv, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { toDataURL } from 'qrcode';
 
 import { KLPQ_SERVICE_URL } from './api-clients';
 import { logger } from './logs';
@@ -114,6 +115,15 @@ async function createInvitation() {
   const id = randomUUID();
   const token = randomBytes(32).toString('base64url');
   const key = randomBytes(32).toString('base64url');
+  const code = `klpq1.${id}.${token}.${key}`;
+  const link = companionUrl();
+
+  link.hash = `pair=${code}`;
+
+  const qrCode = await toDataURL(link.href, {
+    errorCorrectionLevel: 'M',
+    scale: 6,
+  });
   const current = Object.keys(state.keys).length
     ? await request<RelayStatus>(state, 'desktop')
     : emptyStatus;
@@ -142,7 +152,7 @@ async function createInvitation() {
   }
   saveState({ ...state, keys });
 
-  return { code: `klpq1.${id}.${token}.${key}`, expiresAt: result.expiresAt };
+  return { code, qrCode, expiresAt: result.expiresAt };
 }
 
 async function sendAlert(type: 'live' | 'test', name: string) {

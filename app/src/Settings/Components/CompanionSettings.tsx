@@ -9,6 +9,7 @@ interface CompanionStatus {
 
 interface Invitation {
   code: string;
+  qrCode: string;
   expiresAt: string;
 }
 
@@ -127,32 +128,41 @@ export default function CompanionSettings() {
       </button>
       {invitation && (
         <div className="invitation">
-          <label htmlFor="phone-pairing-code">
-            Paste this code into the companion on your phone before{' '}
+          <p>Open the companion on your phone and tap Scan pairing QR code.</p>
+          <img
+            src={invitation.qrCode}
+            alt="Phone pairing QR code"
+            className="pairing-qr"
+          />
+          <p>
+            Code expires at{' '}
             {new Date(invitation.expiresAt).toLocaleTimeString([], {
               hour: 'numeric',
               minute: '2-digit',
             })}
             .
-          </label>
-          <textarea
-            id="phone-pairing-code"
-            readOnly
-            value={invitation.code}
-            onFocus={(event) => event.target.select()}
-          />
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() =>
-              void run(async () => {
-                await invoke('companion_copy', invitation.code);
-                setMessage('Pairing code copied.');
-              })
-            }
-          >
-            Copy pairing code
-          </button>
+          </p>
+          <details>
+            <summary>Pair manually</summary>
+            <textarea
+              aria-label="Manual pairing code"
+              readOnly
+              value={invitation.code}
+              onFocus={(event) => event.target.select()}
+            />
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  await invoke('companion_copy', invitation.code);
+                  setMessage('Pairing code copied.');
+                })
+              }
+            >
+              Copy pairing code
+            </button>
+          </details>
         </div>
       )}
       <button
@@ -204,6 +214,17 @@ const Panel = styled.section`
   .invitation {
     display: grid;
     gap: 6px;
+  }
+
+  .pairing-qr {
+    display: block;
+    width: min(100%, 300px);
+    height: auto;
+    justify-self: center;
+  }
+
+  summary {
+    cursor: pointer;
   }
 
   textarea,

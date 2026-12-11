@@ -142,9 +142,12 @@ electron-dev
 The companion relays live alerts from one running desktop to one paired PWA.
 Open `Settings → Phone Companion` in Electron and select `Pair phone`.
 Open the relay's `/companion/` page on your phone. On iPhone or iPad, add it to
-the Home Screen and reopen it from there. Paste the code, enable notifications,
-and use `Send test notification` in Electron. The code includes the encryption
-key, so transfer it privately. Use `Disconnect phone` to revoke the pairing.
+the Home Screen and reopen it from there. Tap `Scan pairing QR code`, scan
+the code on the desktop, then tap `Pair desktop` and enable notifications.
+Use `Pair manually` in Electron if you need to copy and paste the code instead.
+Keep the QR code and manual code private. Both include the encryption key.
+Use `Send test notification` to check the connection and `Disconnect phone`
+to revoke the pairing.
 
 To run the companion against your own relay:
 
