@@ -17,9 +17,11 @@ async function invoke<T>(channel: string, value?: string): Promise<T> {
     result: T;
     error?: string;
   }>(channel, value);
+
   if (error) {
     throw new Error(error);
   }
+
   return result;
 }
 
@@ -34,16 +36,22 @@ export default function CompanionSettings() {
 
   async function refresh() {
     const request = ++statusRequest.current;
+
     try {
       const current = await invoke<CompanionStatus>('companion_status');
-      if (request !== statusRequest.current) return;
+
+      if (request !== statusRequest.current) {
+        return;
+      }
       setStatus(current);
       setConnectionError(false);
       if (!current.pendingId) {
         setInvitation(undefined);
       }
     } catch {
-      if (request === statusRequest.current) setConnectionError(true);
+      if (request === statusRequest.current) {
+        setConnectionError(true);
+      }
     }
   }
 
@@ -54,6 +62,7 @@ export default function CompanionSettings() {
         void refresh();
       }
     }, 5000);
+
     return () => {
       statusRequest.current++;
       window.clearInterval(timer);
@@ -80,6 +89,7 @@ export default function CompanionSettings() {
   }
 
   let label = 'No phone paired';
+
   if (connectionError) {
     label = 'Could not reach the companion relay';
   } else if (!status) {

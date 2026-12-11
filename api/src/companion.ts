@@ -27,9 +27,11 @@ function companionUrl() {
     process.env.KLPQ_COMPANION_URL || KLPQ_SERVICE_URL,
   );
   const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) {
     throw new Error('The companion relay requires HTTPS.');
   }
+
   return url;
 }
 
@@ -39,6 +41,7 @@ function statePath() {
 
 function readState(): LocalState | undefined {
   const file = statePath();
+
   if (!existsSync(file)) {
     return;
   }
@@ -46,6 +49,7 @@ function readState(): LocalState | undefined {
   const state = encrypted
     ? safeStorage.decryptString(Buffer.from(data, 'base64'))
     : data;
+
   return JSON.parse(state);
 }
 
@@ -80,6 +84,7 @@ async function request<T>(
       timeout: 10000,
       maxRedirects: 0,
     });
+
     return response;
   } catch (error) {
     if (axios.isAxiosError<{ error?: string }>(error)) {
@@ -91,11 +96,13 @@ async function request<T>(
   }
 }
 
-async function getStatus() {
+function getStatus() {
   const state = readState();
+
   if (!state) {
     return emptyStatus;
   }
+
   return request<RelayStatus>(state, 'desktop');
 }
 
@@ -112,6 +119,7 @@ async function createInvitation() {
     : emptyStatus;
 
   const keys = { [id]: key };
+
   for (const previous of [current.activeId, current.pendingId]) {
     if (previous && state.keys[previous]) {
       keys[previous] = state.keys[previous];
@@ -126,6 +134,7 @@ async function createInvitation() {
     'POST',
     { id, token },
   );
+
   for (const previous of Object.keys(keys)) {
     if (previous !== result.activeId && previous !== result.pendingId) {
       delete keys[previous];
@@ -138,16 +147,23 @@ async function createInvitation() {
 
 async function sendAlert(type: 'live' | 'test', name: string) {
   const state = readState();
+
   if (!state || Object.keys(state.keys).length === 0) {
-    if (type === 'test') throw new Error('Pair a phone first.');
+    if (type === 'test') {
+      throw new Error('Pair a phone first.');
+    }
+
     return;
   }
 
   const { activeId, subscribed } = await request<RelayStatus>(state, 'desktop');
   const key = activeId && state.keys[activeId];
+
   if (!key || !subscribed) {
-    if (type === 'test')
+    if (type === 'test') {
       throw new Error('Enable notifications on the paired phone first.');
+    }
+
     return;
   }
 
@@ -158,6 +174,7 @@ async function sendAlert(type: 'live' | 'test', name: string) {
     Buffer.from(key, 'base64url'),
     iv,
   );
+
   cipher.setAAD(Buffer.from(`1:${activeId}:${id}`));
   const payload = JSON.stringify({
     type,
@@ -185,6 +202,7 @@ export function publishLiveAlert(name: string) {
 }
 
 let changingPairing = false;
+
 async function changePairing<T>(change: () => Promise<T>) {
   if (changingPairing) {
     throw new Error('Another pairing change is in progress.');
@@ -206,6 +224,7 @@ export function registerCompanionHandlers() {
     companion_disconnect: () =>
       changePairing(async () => {
         const state = readState();
+
         if (state) {
           await request(state, 'desktop', 'DELETE');
           saveState({ ...state, keys: {} });
