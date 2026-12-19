@@ -217,6 +217,7 @@ function liveSnapshot(channels: readonly Channel[]) {
     name: string;
     service: string;
     pinned: boolean;
+    liveSince: number;
     watchUrl?: string;
   }[] = [];
   const snapshot = { count: channels.length, channels: rows };
@@ -228,6 +229,7 @@ function liveSnapshot(channels: readonly Channel[]) {
       name: channelName(channel.visibleName),
       service: channel.service.name,
       pinned: channel.isPinned,
+      liveSince: channel.lastUpdated,
       watchUrl: channelWatchUrl(channel),
     };
     let rowBytes = Buffer.byteLength(JSON.stringify(row));
