@@ -16,6 +16,42 @@ import { SourcesEnum } from './enums';
 
 export const config = new Config();
 
+export function addCompanionChannel(url: string) {
+  const channel = config.addChannelByUrl(url, SourcesEnum.MANUAL_ACTION);
+
+  if (!channel) {
+    const candidate = Config.buildChannel(url);
+
+    if (
+      !candidate ||
+      !config.channels.some((item) => item.url === candidate.url)
+    ) {
+      return 'invalid';
+    }
+
+    return 'already_present';
+  }
+
+  if (!config.saveFile()) {
+    // Leave the request pending so the desktop can retry after a save failure.
+    config.channels.splice(config.channels.indexOf(channel), 1);
+    throw new Error('Could not save the new channel.');
+  }
+
+  if (main.mainWindow && !main.mainWindow.isDestroyed()) {
+    main.mainWindow.webContents.send(
+      'runChannelUpdates',
+      'companion_channel_add',
+    );
+  }
+
+  void config
+    .runChannelUpdates(channel.service, [channel], 'companion_channel_add')
+    .catch((error) => logger('warn', 'companion_channel_update_failed', error));
+
+  return 'added';
+}
+
 const isTrustedSender = (event: IpcMainEvent | IpcMainInvokeEvent) =>
   main.mainWindow ? event.sender === main.mainWindow.webContents : false;
 

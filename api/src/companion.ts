@@ -1,6 +1,12 @@
 import axios from 'axios';
 import { app, clipboard, ipcMain, safeStorage, shell } from 'electron';
-import { createCipheriv, randomBytes, randomUUID } from 'node:crypto';
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHmac,
+  randomBytes,
+  randomUUID,
+} from 'node:crypto';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { toDataURL } from 'qrcode';
@@ -200,6 +206,119 @@ function encrypt(key: string, payload: string, context: string) {
     iv: iv.toString('base64url'),
     ciphertext: ciphertext.toString('base64url'),
   };
+}
+
+function channelRequestKey(key: string, pairingId: string) {
+  // Existing phones have a decrypt-only pairing key. Give them a separate
+  // derived key for channel requests, wrapped with the original pairing key.
+  return createHmac('sha256', Buffer.from(key, 'base64url'))
+    .update(`1:channel-request-key:${pairingId}`)
+    .digest('base64url');
+}
+
+interface ChannelRequest {
+  id: string;
+  iv: string;
+  ciphertext: string;
+}
+
+type ChannelRequestOutcome = 'added' | 'already_present' | 'invalid';
+
+function readChannelRequest(
+  request: ChannelRequest,
+  key: string,
+  pairingId: string,
+) {
+  try {
+    const bytes = Buffer.from(request.ciphertext, 'base64url');
+    const decipher = createDecipheriv(
+      'aes-256-gcm',
+      Buffer.from(key, 'base64url'),
+      Buffer.from(request.iv, 'base64url'),
+    );
+
+    decipher.setAAD(
+      Buffer.from(`1:channel-request:${pairingId}:${request.id}`),
+    );
+    decipher.setAuthTag(bytes.subarray(-16));
+
+    const value = Buffer.concat([
+      decipher.update(bytes.subarray(0, -16)),
+      decipher.final(),
+    ]).toString('utf8');
+    const url = new URL(value);
+
+    if (
+      url.hostname &&
+      ['http:', 'https:', 'rtmp:', 'rtmps:'].includes(url.protocol) &&
+      url.href.length <= 2048
+    ) {
+      return url.href;
+    }
+  } catch {
+    // Invalid or unauthentic requests cannot modify the channel list.
+  }
+}
+
+export function startCompanionChannelSync(
+  addChannel: (url: string) => ChannelRequestOutcome,
+) {
+  async function checkRequests() {
+    const state = readState();
+
+    if (!state || !Object.keys(state.keys).length || changingPairing) {
+      return;
+    }
+
+    const { pairingId, requests } = await request<{
+      pairingId: string | null;
+      requests: ChannelRequest[];
+    }>(state, 'desktop/channel-requests');
+    const key = pairingId && state.keys[pairingId];
+
+    if (!pairingId || !key || !Array.isArray(requests)) {
+      return;
+    }
+
+    const requestKey = channelRequestKey(key, pairingId);
+
+    for (const item of requests) {
+      if (changingPairing || readState()?.keys[pairingId] !== key) {
+        return;
+      }
+      if (
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+          item.id,
+        )
+      ) {
+        continue;
+      }
+
+      const url = readChannelRequest(item, requestKey, pairingId);
+      const outcome = url ? addChannel(url) : 'invalid';
+
+      logger('info', 'companion_channel_request', item.id, outcome);
+      await request(state, `desktop/channel-requests/${item.id}`, 'PUT', {
+        pairingId,
+        outcome,
+      });
+    }
+  }
+
+  function tick() {
+    let delay = 10_000;
+
+    void checkRequests()
+      .catch((error) => {
+        delay = 30_000;
+        if (!(error instanceof RelayRequestError && error.status === 404)) {
+          logger('warn', 'companion_channel_sync_failed', error);
+        }
+      })
+      .finally(() => setTimeout(tick, delay).unref());
+  }
+
+  tick();
 }
 
 function channelName(name: string) {
@@ -582,7 +701,7 @@ export function startCompanionLiveSync(liveChannels: () => readonly Channel[]) {
     );
     const key = activeId && state.keys[activeId];
 
-    if (!key || alertMode === undefined) {
+    if (!activeId || !key || alertMode === undefined) {
       retryAfter = Date.now() + 30_000;
 
       return;
@@ -591,6 +710,11 @@ export function startCompanionLiveSync(liveChannels: () => readonly Channel[]) {
     await request(state, 'live', 'PUT', {
       pairingId: activeId,
       ...encrypt(key, payload, `1:live:${activeId}`),
+      channelRequestKey: encrypt(
+        key,
+        channelRequestKey(key, activeId),
+        `1:channel-key:${activeId}`,
+      ),
     });
     lastSnapshot = { payload, sentAt: Date.now() };
   }
