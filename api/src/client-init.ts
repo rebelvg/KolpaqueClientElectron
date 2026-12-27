@@ -5,7 +5,7 @@ import { init as versionInit } from './version-check';
 import { init as logsInit, logger } from './logs';
 import { init as socketInit } from './socket-client';
 import { init as clientsInit } from './api-clients';
-import { startCompanionLiveSync } from './companion';
+import { startCompanionAlertSync, startCompanionLiveSync } from './companion';
 import { config } from './settings-file';
 
 export async function init(): Promise<void> {
@@ -17,6 +17,7 @@ export async function init(): Promise<void> {
 
   await clientsInit();
 
+  startCompanionAlertSync();
   await checkInit();
   startCompanionLiveSync(() => config.find({ isLive: true }).channels);
   await infoInit();

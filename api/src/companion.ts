@@ -42,9 +42,7 @@ function statePath() {
   return join(app.getPath('userData'), 'companion-push.json');
 }
 
-function readState(): LocalState | undefined {
-  const file = statePath();
-
+function readLocalFile<T>(file: string): T | undefined {
   if (!existsSync(file)) {
     return;
   }
@@ -56,10 +54,9 @@ function readState(): LocalState | undefined {
   return JSON.parse(state);
 }
 
-function saveState(state: LocalState) {
-  const file = statePath();
+function saveLocalFile(file: string, value: unknown) {
   const temp = `${file}.tmp`;
-  const json = JSON.stringify(state);
+  const json = JSON.stringify(value);
   const encrypted =
     safeStorage.isEncryptionAvailable() &&
     (process.platform !== 'linux' ||
@@ -70,6 +67,26 @@ function saveState(state: LocalState) {
 
   writeFileSync(temp, JSON.stringify({ encrypted, data }), { mode: 0o600 });
   renameSync(temp, file);
+}
+
+function readState() {
+  return readLocalFile<LocalState>(statePath());
+}
+
+function saveState(state: LocalState) {
+  saveLocalFile(statePath(), state);
+}
+
+class RelayRequestError extends Error {
+  constructor(
+    message: string,
+    public readonly endpoint: string,
+    public readonly status?: number,
+    public readonly code?: string,
+    public readonly retryAfter?: number,
+  ) {
+    super(message);
+  }
 }
 
 async function request<T>(
@@ -91,8 +108,14 @@ async function request<T>(
     return response;
   } catch (error) {
     if (axios.isAxiosError<{ error?: string }>(error)) {
-      throw new Error(
+      const retryAfter = Number(error.response?.headers['retry-after']);
+
+      throw new RelayRequestError(
         error.response?.data?.error || 'The companion relay is unavailable.',
+        endpoint,
+        error.response?.status,
+        error.code,
+        Number.isFinite(retryAfter) ? retryAfter * 1000 : undefined,
       );
     }
     throw error;
@@ -249,19 +272,112 @@ function liveSnapshot(channels: readonly Channel[]) {
   return JSON.stringify(snapshot);
 }
 
-type Alert =
-  | { type: 'live'; name: string; pinned: boolean; desktopEligible: boolean }
-  | { type: 'test'; name: string };
+type LiveAlert = {
+  type: 'live';
+  name: string;
+  pinned: boolean;
+  desktopEligible: boolean;
+};
+type Alert = LiveAlert | { type: 'test'; name: string };
 
-async function sendAlert(alert: Alert) {
+interface QueuedAlert extends LiveAlert {
+  id: string;
+  time: number;
+  pairingIds: string[];
+  attempts: number;
+  retryAt: number;
+}
+
+const alertLifetime = 15 * 60 * 1000;
+
+function queuePath() {
+  return join(app.getPath('userData'), 'companion-alert-queue.json');
+}
+
+function readQueue() {
+  return readLocalFile<QueuedAlert[]>(queuePath()) ?? [];
+}
+
+function saveQueue(queue: QueuedAlert[]) {
+  saveLocalFile(queuePath(), queue);
+}
+
+function updateQueuedAlert(id: string, next?: QueuedAlert) {
+  const queue = readQueue();
+  const index = queue.findIndex((alert) => alert.id === id);
+
+  if (index !== -1) {
+    queue.splice(index, 1, ...(next ? [next] : []));
+    saveQueue(queue);
+  }
+}
+
+function eligibleForAlert(alert: LiveAlert, mode: RelayStatus['alertMode']) {
+  return (
+    mode === 'all' ||
+    (mode === 'pinned' && alert.pinned) ||
+    (mode === 'desktop' && alert.desktopEligible)
+  );
+}
+
+async function sendEvent(
+  state: LocalState,
+  pairingId: string,
+  key: string,
+  alert: Alert,
+  id: string,
+  time: number,
+) {
+  const payload = JSON.stringify({
+    type: alert.type,
+    name: channelName(alert.name),
+    time,
+  });
+
+  await request(state, 'events', 'POST', {
+    id,
+    pairingId,
+    ...encrypt(key, payload, `1:${pairingId}:${id}`),
+  });
+}
+
+async function sendTestAlert() {
   const state = readState();
 
   if (!state || Object.keys(state.keys).length === 0) {
-    if (alert.type === 'test') {
-      throw new Error('Pair a phone first.');
-    }
+    throw new Error('Pair a phone first.');
+  }
 
-    return;
+  const { activeId, subscribed } = await request<RelayStatus>(state, 'desktop');
+  const key = activeId && state.keys[activeId];
+
+  if (!activeId || !key || !subscribed) {
+    throw new Error('Enable notifications on the paired phone first.');
+  }
+
+  const id = randomUUID();
+
+  try {
+    await sendEvent(
+      state,
+      activeId,
+      key,
+      { type: 'test', name: 'Test notification' },
+      id,
+      Date.now(),
+    );
+    logger('info', 'companion_push_accepted', id, 'test');
+  } catch (error) {
+    logger('warn', 'companion_push_failed', id, 'test', error);
+    throw error;
+  }
+}
+
+async function deliverQueuedAlert(alert: QueuedAlert) {
+  const state = readState();
+
+  if (!state || !alert.pairingIds.some((id) => state.keys[id])) {
+    return 'pairing_removed';
   }
 
   const {
@@ -271,35 +387,126 @@ async function sendAlert(alert: Alert) {
   } = await request<RelayStatus>(state, 'desktop');
   const key = activeId && state.keys[activeId];
 
-  if (!key || !subscribed) {
-    if (alert.type === 'test') {
-      throw new Error('Enable notifications on the paired phone first.');
+  if (!activeId || !key || !alert.pairingIds.includes(activeId)) {
+    return 'pairing_changed';
+  }
+  if (!subscribed) {
+    return 'phone_not_subscribed';
+  }
+  if (!eligibleForAlert(alert, alertMode)) {
+    return `filtered_${alertMode}`;
+  }
+
+  // Bind the event to this pairing before the first send, including retries
+  // after a desktop restart or a timeout with an ambiguous outcome.
+  alert.pairingIds = [activeId];
+  updateQueuedAlert(alert.id, alert);
+  await sendEvent(state, activeId, key, alert, alert.id, alert.time);
+
+  return 'accepted';
+}
+
+let flushingAlerts = false;
+let alertRetryAfter = 0;
+
+async function flushAlerts() {
+  if (flushingAlerts || Date.now() < alertRetryAfter) {
+    return;
+  }
+  flushingAlerts = true;
+
+  try {
+    for (const alert of readQueue()) {
+      const now = Date.now();
+
+      if (now - alert.time >= alertLifetime) {
+        updateQueuedAlert(alert.id);
+        logger(
+          'warn',
+          'companion_push_expired',
+          alert.id,
+          alert.name,
+          alert.attempts,
+        );
+        continue;
+      }
+      if (now < alert.retryAt) {
+        continue;
+      }
+
+      const attempt = alert.attempts + 1;
+
+      try {
+        const outcome = await deliverQueuedAlert(alert);
+
+        updateQueuedAlert(alert.id);
+        logger(
+          'info',
+          `companion_push_${outcome}`,
+          alert.id,
+          alert.name,
+          attempt,
+        );
+      } catch (error) {
+        const endpoint =
+          error instanceof RelayRequestError ? error.endpoint : undefined;
+        const status =
+          error instanceof RelayRequestError ? error.status : undefined;
+        const code =
+          error instanceof RelayRequestError ? error.code : undefined;
+        const retryable =
+          status === undefined ||
+          status === 408 ||
+          status === 429 ||
+          status >= 500;
+        const message =
+          error instanceof Error ? error.message : 'Unknown error';
+
+        logger(
+          'warn',
+          'companion_push_failed',
+          alert.id,
+          alert.name,
+          attempt,
+          endpoint,
+          status,
+          code,
+          message,
+        );
+
+        if (!retryable) {
+          updateQueuedAlert(alert.id);
+          continue;
+        }
+
+        const delay = Math.min(
+          alertLifetime,
+          Math.max(
+            Math.min(60_000, 5000 * 2 ** (attempt - 1)),
+            error instanceof RelayRequestError ? (error.retryAfter ?? 0) : 0,
+          ),
+        );
+
+        alert.attempts = attempt;
+        alert.retryAt = Date.now() + delay;
+        updateQueuedAlert(alert.id, alert);
+        alertRetryAfter = alert.retryAt;
+        logger(
+          'info',
+          'companion_push_retry',
+          alert.id,
+          alert.name,
+          attempt,
+          delay,
+        );
+        break;
+      }
     }
-
-    return;
+  } catch (error) {
+    logger('warn', 'companion_push_queue_failed', error);
+  } finally {
+    flushingAlerts = false;
   }
-
-  if (
-    alert.type === 'live' &&
-    alertMode !== 'all' &&
-    !(alertMode === 'pinned' && alert.pinned) &&
-    !(alertMode === 'desktop' && alert.desktopEligible)
-  ) {
-    return;
-  }
-
-  const id = randomUUID();
-  const payload = JSON.stringify({
-    type: alert.type,
-    name: channelName(alert.name),
-    time: Date.now(),
-  });
-
-  await request(state, 'events', 'POST', {
-    id,
-    pairingId: activeId,
-    ...encrypt(key, payload, `1:${activeId}:${id}`),
-  });
 }
 
 export function publishLiveAlert(
@@ -307,9 +514,37 @@ export function publishLiveAlert(
   pinned: boolean,
   desktopEligible: boolean,
 ) {
-  void sendAlert({ type: 'live', name, pinned, desktopEligible }).catch(() =>
-    logger('warn', 'companion_push_failed'),
-  );
+  try {
+    const state = readState();
+    const pairingIds = Object.keys(state?.keys ?? {});
+
+    if (!pairingIds.length) {
+      return;
+    }
+
+    const alert: QueuedAlert = {
+      type: 'live',
+      name: channelName(name),
+      pinned,
+      desktopEligible,
+      id: randomUUID(),
+      time: Date.now(),
+      pairingIds,
+      attempts: 0,
+      retryAt: 0,
+    };
+
+    saveQueue([...readQueue(), alert]);
+    logger('info', 'companion_push_queued', alert.id, alert.name);
+    void flushAlerts();
+  } catch (error) {
+    logger('warn', 'companion_push_queue_failed', name, error);
+  }
+}
+
+export function startCompanionAlertSync() {
+  void flushAlerts();
+  setInterval(() => void flushAlerts(), 5000).unref();
 }
 
 export function startCompanionLiveSync(liveChannels: () => readonly Channel[]) {
@@ -391,8 +626,7 @@ export function registerCompanionHandlers() {
     companion_status: getStatus,
     companion_open: () => shell.openExternal(companionUrl().href),
     companion_pair: () => changePairing(createInvitation),
-    companion_test: () =>
-      sendAlert({ type: 'test', name: 'Test notification' }),
+    companion_test: sendTestAlert,
     companion_disconnect: () =>
       changePairing(async () => {
         const state = readState();
