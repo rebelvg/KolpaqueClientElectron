@@ -19,11 +19,9 @@ async function getStats(
   for (const channel of channels) {
     const channelData = await kickClient.getChannel(channel.name);
 
-    if (!channelData) {
-      return;
+    if (channelData) {
+      streamStatusMap[channel.name] = channelData.livestream?.is_live || false;
     }
-
-    streamStatusMap[channel.name] = channelData.livestream?.is_live || false;
 
     await sleep(1000);
   }

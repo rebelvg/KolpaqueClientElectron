@@ -629,6 +629,7 @@ async function flushAlerts() {
 }
 
 export function publishLiveAlert(
+  id: string,
   name: string,
   pinned: boolean,
   desktopEligible: boolean,
@@ -646,7 +647,7 @@ export function publishLiveAlert(
       name: channelName(name),
       pinned,
       desktopEligible,
-      id: randomUUID(),
+      id,
       time: Date.now(),
       pairingIds,
       attempts: 0,
@@ -657,7 +658,7 @@ export function publishLiveAlert(
     logger('info', 'companion_push_queued', alert.id, alert.name);
     void flushAlerts();
   } catch (error) {
-    logger('warn', 'companion_push_queue_failed', name, error);
+    logger('warn', 'companion_push_queue_failed', id, name, error);
   }
 }
 

@@ -1,5 +1,6 @@
 import { shell, Notification, nativeImage, NativeImage } from 'electron';
 
+import { randomUUID } from 'node:crypto';
 import { config } from './settings-file';
 import { logger } from './logs';
 import { iconPathBalloon } from './main';
@@ -10,11 +11,30 @@ export function printNotification(
   title: string,
   content: string,
   channel: Channel | null = null,
+  id: string = randomUUID(),
 ): void {
   logger('info', 'printNotification', title, content);
 
-  if (shouldNotify(channel)) {
-    printNewNotification(title, content, channel);
+  const eligible = shouldNotify(channel);
+
+  logger('info', 'notification_eligibility', id, {
+    title,
+    service: channel?.service.name,
+    channel: channel?.name,
+    isPinned: channel?.isPinned,
+    showNotifications: config.settings.showNotifications,
+    showNotificationsOnlyFavorites:
+      config.settings.showNotificationsOnlyFavorites,
+    eligible,
+  });
+  if (!eligible) {
+    return;
+  }
+
+  try {
+    printNewNotification(title, content, channel, id);
+  } catch (error) {
+    logger('warn', 'notification_failed', id, error);
   }
 }
 
@@ -31,6 +51,7 @@ function printNewNotification(
   title: string,
   content: string,
   channel: Channel | null,
+  id: string,
 ): void {
   let icon: string | NativeImage = iconPathBalloon;
 
@@ -49,6 +70,11 @@ function printNewNotification(
     silent: !config.settings.enableNotificationSounds,
   });
 
+  notification.on('show', () => logger('info', 'notification_show', id));
+  notification.on('close', () => logger('info', 'notification_close', id));
+  notification.on('failed', (_event, error) => {
+    logger('warn', 'notification_failed', id, error);
+  });
   notification.on('click', () => {
     onBalloonClick(title, content, channel);
   });

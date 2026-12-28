@@ -172,20 +172,26 @@ export class Channel extends EventEmitter {
       return;
     }
 
-    logger('info', this.url, 'went_online');
+    logger('info', this.url, 'went_online', {
+      printBalloon,
+      isPinned: this.isPinned,
+    });
 
     if (printBalloon) {
-      publishLiveAlert(this.visibleName, this.isPinned, shouldNotify(this));
+      const alertId = uuid.v4();
 
-      if (!this.autoStart) {
-        printNotification('Stream is Live', this.visibleName, this);
-      } else {
-        printNotification(
-          'Stream is Live with Autostart',
-          this.visibleName,
-          this,
-        );
-      }
+      publishLiveAlert(
+        alertId,
+        this.visibleName,
+        this.isPinned,
+        shouldNotify(this),
+      );
+      printNotification(
+        this.autoStart ? 'Stream is Live with Autostart' : 'Stream is Live',
+        this.visibleName,
+        this,
+        alertId,
+      );
     }
 
     if (
